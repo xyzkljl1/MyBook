@@ -991,7 +991,9 @@ namespace MyBook
             foreach (var row in ReadIBKRMoneyDetails(report, IBKRDepositWithdrawSection))
             {
                 var amount = ParseIBKRDecimalAt(row, 3, "deposit/withdrawal");
-                var label = row.Fields[2].StartsWith("内部转", StringComparison.Ordinal) ? "账户转账" : amount >= 0 ? "存款" : "取款";
+                var accountTransfer = row.Fields[2].StartsWith("内部转", StringComparison.Ordinal)
+                    || row.Fields[2].StartsWith("自动客户账户转账服务(ACATS)转入 ", StringComparison.Ordinal);
+                var label = accountTransfer ? "账户转账" : amount >= 0 ? "存款" : "取款";
                 // 普通出入金由公共账户规则判断；报表明确列出的内部账户转账保留原标记。
                 Add(row, label, "转账", label == "账户转账");
             }
