@@ -14,12 +14,29 @@ partial class WebUtil
 {
     private sealed record FirstTradeExportRow(DateTime Date, DateTime? Settlement, string Type, string Symbol,
         decimal Quantity, decimal Price, decimal Amount, string Description, string? Subaccount = null,
-        string? FitId = null, decimal? Commission = null, decimal? Fees = null, decimal WithheldTax = 0);
+        string? FitId = null, decimal? Commission = null, decimal? Fees = null, decimal WithheldTax = 0,
+        string? TransferToLabel = null);
 
     private static List<FirstTradeTransaction>? ReconcileFirstTradeSources(FirstTradeAccountCapture item)
     {
         var csv = ReadFirstTradeCsv(item.Csv);
         var (ofx, asOf) = ReadFirstTradeOfx(item);
+        var type7Journals = csv.Where(r => r.Type == "OTHER" && r.Quantity != 0
+                && r.Description.EndsWith("TFR from Type 7", StringComparison.Ordinal))
+            .Select(r => (r.Date, r.Symbol, Math.Abs(r.Quantity))).ToHashSet();
+        // OFX can truncate the transfer name before the ACAT reference present in the CSV.
+        var truncatedMatches = new HashSet<FirstTradeExportRow>();
+        for (var i = 0; i < ofx.Count; i++)
+        {
+            var row = ofx[i];
+            if (row.TransferToLabel is not string label) continue;
+            var candidates = csv.Where(r => r.Date == row.Date && r.Amount == row.Amount && r.Quantity == 0
+                && Clean(r.Description).Contains(label, StringComparison.Ordinal)).ToList();
+            if (!candidates.Any(r => r.Type == "ACATS_CASH")) continue;
+            if (candidates.Count != 1 || !truncatedMatches.Add(candidates[0]))
+                throw new FirstTradeException("ambiguous truncated OFX ACATS transfer name");
+            ofx[i] = row with { Type = "ACATS_CASH" };
+        }
         var result = new List<FirstTradeTransaction>();
         var pending = false;
         var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -31,14 +48,15 @@ partial class WebUtil
             var type = FirstTradeText(row, "trans_str");
             if (type == "WITHDRAW") type = "WITHDRAWAL";
             var description = FirstTradeText(row, "description");
-            type = NormalizeFirstTradeCashType(type, description);
             var subaccount = FirstTradeText(row, "account_type");
             var symbol = FirstTradeText(row, "symbol", allowEmpty: true);
             var quantity = FirstTradeNumber(row, "quantity");
             var price = FirstTradeNumber(row, "trade_price");
             var amount = FirstTradeNumber(row, "amount");
-            if (subaccount is not ("Cash" or "Margin")) throw new FirstTradeException("unsupported history subaccount");
+            type = NormalizeFirstTradeCashType(type, description, quantity, amount);
             var tx = new FirstTradeTransaction("", date, type, description, subaccount, symbol, quantity, price, amount);
+            if (subaccount is not ("Cash" or "Margin") && !IsFirstTradeType7Transfer(tx))
+                throw new FirstTradeException("unsupported history subaccount");
             var csvRow = Match(csv, tx, "CSV");
             var withheldTax = csvRow?.WithheldTax ?? 0;
             var ofxRow = Match(ofx, tx, "OFX", withheldTax);
@@ -72,8 +90,9 @@ partial class WebUtil
             else if (commission != 0 || fees != 0)
                 throw new FirstTradeException("non-trade has unsupported embedded charges");
             // Description is mutable. Decimal strings avoid JSON scale differences changing identity.
+            var identityQuantity = type == "OTHER" && IsFirstTradeOutgoingAcats(description) ? -Math.Abs(quantity) : Math.Abs(quantity);
             var hash = FirstTradeHash(JsonSerializer.Serialize(new { date, type, subaccount, symbol,
-                quantity = Math.Abs(quantity).ToString("G29", CultureInfo.InvariantCulture),
+                quantity = identityQuantity.ToString("G29", CultureInfo.InvariantCulture),
                 price = price.ToString("G29", CultureInfo.InvariantCulture), amount = amount.ToString("G29", CultureInfo.InvariantCulture) }));
             occurrences.TryGetValue(hash, out var occurrence);
             occurrences[hash] = ++occurrence;
@@ -87,16 +106,20 @@ partial class WebUtil
 
         bool InRange(FirstTradeExportRow row) => row.Date >= item.HistoryFrom.Date && row.Date <= item.HistoryThrough.Date;
 
-        static FirstTradeExportRow? Match(List<FirstTradeExportRow> rows, FirstTradeTransaction tx, string source, decimal withheldTax = 0)
+        FirstTradeExportRow? Match(List<FirstTradeExportRow> rows, FirstTradeTransaction tx, string source, decimal withheldTax = 0)
         {
             // CSV labels cash transfers OTHER. OFX also labels the separately reported card fee DEBIT.
             var candidates = rows.Where(r => r.Date == tx.Date
                 && (r.Type == tx.Type || source == "CSV" && r.Type == "OTHER" && tx.Type is "DEPOSIT" or "WITHDRAWAL"
                     || source == "OFX" && r.Type == "WITHDRAWAL" && tx.Type == "FEE"
-                        && NormalizeFirstTradeCashType("OTHER", tx.Description) == "FEE")
+                        && NormalizeFirstTradeCashType("OTHER", tx.Description, tx.Quantity, tx.Amount) == "FEE")
                 && r.Amount == tx.Amount - withheldTax
                 && Math.Abs(r.Quantity) == Math.Abs(tx.Quantity) && r.Price == tx.Price
                 && (r.Quantity == 0 || r.Symbol == tx.Symbol)
+                && (source != "CSV" || tx.Type != "OTHER" || tx.Quantity == 0
+                    || IsFirstTradeOutgoingAcats(r.Description) == IsFirstTradeOutgoingAcats(tx.Description)
+                        && (!type7Journals.Contains((tx.Date, tx.Symbol, Math.Abs(tx.Quantity))) && !IsFirstTradeType7Transfer(tx)
+                            || Type7JournalLabel(r.Description) == Type7JournalLabel(tx.Description)))
                 && (r.Subaccount is null || r.Subaccount.Equals(tx.Subaccount, StringComparison.OrdinalIgnoreCase))).ToList();
             if (candidates.Count > 1)
                 candidates = candidates.Where(r => Clean(r.Description) == Clean(tx.Description)).ToList();
@@ -106,12 +129,17 @@ partial class WebUtil
             if (found is not null) rows.Remove(found);
             return found;
         }
+        static string? Type7JournalLabel(string description) =>
+            description.EndsWith("TFR from Type 7", StringComparison.Ordinal) ? "TFR from Type 7"
+            : description.EndsWith("TFR to Type 2", StringComparison.Ordinal) ? "TFR to Type 2" : null;
         static string Clean(string value) => Regex.Replace(value.ToUpperInvariant(), @"\s+", " ").Trim();
     }
 
-    private static string NormalizeFirstTradeCashType(string type, string description)
+    private static string NormalizeFirstTradeCashType(string type, string description, decimal quantity, decimal amount)
     {
         if (type != "OTHER") return type;
+        if (quantity == 0 && amount < 0 && IsFirstTradeTransferFee(description)) return "ACATS_FEE";
+        if (quantity == 0 && amount != 0 && IsFirstTradeOutgoingAcats(description)) return "ACATS_CASH";
         if (IsFirstTradeFeeReimbursement(description)) return "FEE_REFUND";
         if (description.Contains("CASH ADVANCE ATM ", StringComparison.Ordinal)) return "WITHDRAWAL";
         if (description.Contains("FOREIGN CARD TRANSACTION FEE ", StringComparison.Ordinal)) return "FEE";
@@ -121,11 +149,24 @@ partial class WebUtil
     private static bool IsFirstTradeFeeReimbursement(string description) =>
         Regex.IsMatch(description, @"\bTRANSACTION FEE REIMB\b", RegexOptions.CultureInvariant);
 
+    private static bool IsFirstTradeTransferFee(string description) =>
+        description.Trim().Equals("TRANSFER FEE", StringComparison.OrdinalIgnoreCase)
+        || (Regex.IsMatch(description, @"\bACAT", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+            && Regex.IsMatch(description, @"\bTRANSFER FEE\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+
+    private static bool IsFirstTradeOutgoingAcats(string description) =>
+        Regex.IsMatch(description, @"\bTRANSFER TO .+ ACAT", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static bool IsFirstTradeType7Transfer(FirstTradeTransaction tx) => tx.Type == "OTHER" && tx.Quantity != 0
+        && (tx.Subaccount == "Margin" && tx.Description.EndsWith("TFR to Type 2", StringComparison.Ordinal)
+            || tx.Subaccount == "Unknown" && tx.Description.EndsWith("TFR from Type 7", StringComparison.Ordinal));
+
     private static bool IsFirstTradeSubaccountTransfer(FirstTradeTransaction tx) => tx.Type == "OTHER" && tx.Quantity != 0
         && ((tx.Subaccount == "Cash" && (tx.Description.EndsWith("TFR to Type 2", StringComparison.Ordinal)
                 || tx.Description.EndsWith("TFR from Type 2", StringComparison.Ordinal)))
             || (tx.Subaccount == "Margin" && (tx.Description.EndsWith("TFR from Type 1", StringComparison.Ordinal)
-                || tx.Description.EndsWith("TFR to Type 1", StringComparison.Ordinal))));
+                || tx.Description.EndsWith("TFR to Type 1", StringComparison.Ordinal)))
+            || IsFirstTradeType7Transfer(tx));
 
     private static HashSet<string> MatchFirstTradePrevious(List<FirstTradeTransaction> transactions, List<Record> previous,
         DateTime from, DateTime through)
@@ -180,7 +221,9 @@ partial class WebUtil
             if (fields.Length != expected.Length || FirstTradeDecimal(fields[7]) != 0 || fields[12] is not ("Trade" or "Financial"))
                 throw new FirstTradeException("unsupported CSV row or accrued interest");
             var type = fields[3].ToUpperInvariant() switch { "BUY" => "BOUGHT", "SELL" => "SOLD", var value => value };
-            type = NormalizeFirstTradeCashType(type, fields[4]);
+            var quantity = FirstTradeDecimal(fields[1]);
+            var amount = FirstTradeDecimal(fields[8]);
+            type = NormalizeFirstTradeCashType(type, fields[4], quantity, amount);
             decimal withheldTax = 0;
             if (type == "INTEREST" && fields[4].StartsWith("FULLYPAID LENDING REBATE", StringComparison.Ordinal)
                 && fields[4].Contains("TAX WITHHELD", StringComparison.Ordinal))
@@ -192,8 +235,8 @@ partial class WebUtil
                 if (withheldTax > FirstTradeDecimal(fields[8])) throw new FirstTradeException("lending withholding tax exceeds income");
             }
             result.Add(new(FirstTradeDate(fields[5], "yyyy-MM-dd"), FirstTradeDate(fields[6], "yyyy-MM-dd"),
-                type, fields[0], FirstTradeDecimal(fields[1]), fields[2].Length == 0 ? 0 : FirstTradeDecimal(fields[2]),
-                FirstTradeDecimal(fields[8]), fields[4], Commission: FirstTradeDecimal(fields[9]), Fees: FirstTradeDecimal(fields[10]), WithheldTax: withheldTax));
+                type, fields[0], quantity, fields[2].Length == 0 ? 0 : FirstTradeDecimal(fields[2]),
+                amount, fields[4], Commission: FirstTradeDecimal(fields[9]), Fees: FirstTradeDecimal(fields[10]), WithheldTax: withheldTax));
         }
         return result;
     }
@@ -233,6 +276,11 @@ partial class WebUtil
                 "INCOME" when Text("INCOMETYPE") == "MISC"
                     && description.StartsWith("INTEREST ON CREDIT BALANCE", StringComparison.Ordinal) => "INTEREST",
                 "INVBANKTRAN" when Text("NAME") is "XFER CASH TO MARGIN" or "XFER MARGIN TO CASH" => "OTHER",
+                "INVBANKTRAN" when Text("TRNTYPE") == "DEBIT" && Number("TRNAMT") < 0
+                    && (IsFirstTradeTransferFee(Text("NAME")) || IsFirstTradeTransferFee(description)) => "ACATS_FEE",
+                "INVBANKTRAN" when (Text("TRNTYPE") == "CREDIT" && Number("TRNAMT") > 0
+                    || Text("TRNTYPE") == "DEBIT" && Number("TRNAMT") < 0)
+                    && (IsFirstTradeOutgoingAcats(description) || IsFirstTradeOutgoingAcats(Text("NAME"))) => "ACATS_CASH",
                 "INVBANKTRAN" when Text("TRNTYPE") == "CREDIT"
                     && (IsFirstTradeFeeReimbursement(Text("NAME")) || IsFirstTradeFeeReimbursement(description)) => "FEE_REFUND",
                 "INVBANKTRAN" when Text("TRNTYPE") is "DEP" or "CREDIT" => "DEPOSIT",
@@ -247,7 +295,12 @@ partial class WebUtil
                 symbols.GetValueOrDefault(Text("UNIQUEID"), ""), Number("UNITS"), Number("UNITPRICE"),
                 Number(row.Name.LocalName == "INVBANKTRAN" ? "TRNAMT" : "TOTAL"),
                 description.Length > 0 ? description : Text("NAME"), Text("SUBACCTFUND"), id,
-                trade ? Number("COMMISSION") : null, trade ? Number("FEES") : null));
+                trade ? Number("COMMISSION") : null, trade ? Number("FEES") : null,
+                TransferToLabel: row.Name.LocalName == "INVBANKTRAN"
+                    && (type == "DEPOSIT" && Text("TRNTYPE") == "CREDIT" && Number("TRNAMT") > 0
+                        || type == "WITHDRAWAL" && Number("TRNAMT") < 0)
+                    && Text("NAME").Trim().StartsWith("TRANSFER TO ", StringComparison.Ordinal)
+                    ? Regex.Replace(Text("NAME").ToUpperInvariant(), @"\s+", " ").Trim() : null));
         }
         return (result, asOf);
         static DateTime Date(string? value) => value?.Length >= 8 ? FirstTradeDate(value[..8], "yyyyMMdd")

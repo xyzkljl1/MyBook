@@ -185,12 +185,15 @@ namespace MyBook
                     != group.Count(t => t.Subaccount == "Margin" && t.Description.EndsWith("TFR from Type 1", StringComparison.Ordinal))
                     || group.Count(t => t.Subaccount == "Margin" && t.Description.EndsWith("TFR to Type 1", StringComparison.Ordinal))
                     != group.Count(t => t.Subaccount == "Cash" && t.Description.EndsWith("TFR from Type 2", StringComparison.Ordinal))
+                    || group.Where(IsFirstTradeType7Transfer).GroupBy(t => t.Subaccount == "Margin" ? t.Quantity : -t.Quantity)
+                        .Any(pair => pair.Count(t => t.Subaccount == "Margin") != pair.Count(t => t.Subaccount == "Unknown"))
                     || group.Key.Symbol.Length == 0 || group.Any(t => t.Amount != 0 || t.Price != 0))
                     throw new FirstTradeException("unpaired security subaccount transfer");
             var records = new List<Record>();
             var cash = beginning.Where(h => h.holdingType == HoldingType.Cash).Sum(h => h.totalPrice.v);
             var quantities = beginning.Where(h => h.holdingType != HoldingType.Cash).ToDictionary(h => h.code, h => h.quantity, StringComparer.Ordinal);
             var values = beginning.Where(h => h.holdingType != HoldingType.Cash).ToDictionary(h => h.code, h => h.totalPrice.v, StringComparer.Ordinal);
+            var usedIncomingTransfers = new HashSet<int>();
             foreach (var tx in transactions.OrderBy(t => t.Date).ThenBy(t => t.Key, StringComparer.Ordinal))
             {
                 // Both legs must be present and validated above in this capture, even on repeat imports.
@@ -201,18 +204,21 @@ namespace MyBook
                 var postingDate = tx.SettlementDate ?? tx.Date;
                 string reason;
                 var trade = tx.Type is "BOUGHT" or "SOLD";
-                var isInternal = trade || tx.Type == "OTHER";
+                var isInternal = trade || tx.Type is "OTHER" or "ACATS_CASH";
                 if (tx.Type == "OTHER" && tx.Quantity != 0)
                 {
                     var security = equities.GetValueOrDefault(tx.Symbol)
                         ?? new Holding(tx.Symbol, resolveEquity(tx.Symbol)) { Account = account, currentPrice = new Currency(0, CurrencyType.USD) };
+                    var outgoing = IsFirstTradeOutgoingAcats(tx.Description);
                     if (tx.Amount != 0 || tx.Price != 0
-                        || !System.Text.RegularExpressions.Regex.IsMatch(tx.Description, @"\bTRANSFER FROM .+ ACAT", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                        || !outgoing && !System.Text.RegularExpressions.Regex.IsMatch(tx.Description, @"\bTRANSFER FROM .+ ACAT", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                         throw new FirstTradeException("unsupported security transfer");
-                    var quantity = Math.Abs(tx.Quantity);
+                    var quantity = outgoing ? -Math.Abs(tx.Quantity) : Math.Abs(tx.Quantity);
                     var evidence = item.TransferEvidence.SingleOrDefault(e => e.Date == tx.Date && e.Symbol == tx.Symbol && e.Quantity == quantity)
                         ?? resolveTransfer?.Invoke(tx.Date, tx.Symbol, quantity)
-                        ?? throw new FirstTradeException("security transfer requires matching source-account evidence");
+                        ?? throw new FirstTradeException("security transfer requires matching counterparty evidence");
+                    if (outgoing && (evidence.Value >= 0 || !usedIncomingTransfers.Add(evidence.SourceRecordId)))
+                        throw new FirstTradeException("outgoing security transfer requires a unique incoming valuation");
                     if (!item.TransferEvidence.Contains(evidence)) item.TransferEvidence.Add(evidence);
                     var transferValue = evidence.Value;
                     var counterparty = evidence.Counterparty;
@@ -254,9 +260,10 @@ namespace MyBook
                     {
                         "DEPOSIT" when tx.Amount > 0 => "转账",
                         "WITHDRAWAL" when tx.Amount < 0 => "转账",
+                        "ACATS_CASH" => "转账",
                         "INTEREST" => "利息",
                         "DIVIDEND" => "股息",
-                        "FEE" when tx.Amount < 0 => "手续费",
+                        "FEE" or "ACATS_FEE" when tx.Amount < 0 => "手续费",
                         "FEE_REFUND" when tx.Amount > 0 => "退款",
                         "TAX" when tx.Amount < 0 => "税费",
                         _ => throw new FirstTradeException("unsupported account history transaction type")
