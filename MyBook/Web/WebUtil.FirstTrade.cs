@@ -211,7 +211,7 @@ namespace MyBook
                         ?? new Holding(tx.Symbol, resolveEquity(tx.Symbol)) { Account = account, currentPrice = new Currency(0, CurrencyType.USD) };
                     var outgoing = IsFirstTradeOutgoingAcats(tx.Description);
                     if (tx.Amount != 0 || tx.Price != 0
-                        || !outgoing && !System.Text.RegularExpressions.Regex.IsMatch(tx.Description, @"\bTRANSFER FROM .+ ACAT", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                        || !outgoing && !IsFirstTradeIncomingAcats(tx.Description))
                         throw new FirstTradeException("unsupported security transfer");
                     var quantity = outgoing ? -Math.Abs(tx.Quantity) : Math.Abs(tx.Quantity);
                     var evidence = item.TransferEvidence.SingleOrDefault(e => e.Date == tx.Date && e.Symbol == tx.Symbol && e.Quantity == quantity)

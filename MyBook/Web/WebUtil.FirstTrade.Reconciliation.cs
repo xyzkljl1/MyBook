@@ -22,7 +22,7 @@ partial class WebUtil
         var csv = ReadFirstTradeCsv(item.Csv);
         var (ofx, asOf) = ReadFirstTradeOfx(item);
         var type7Journals = csv.Where(r => r.Type == "OTHER" && r.Quantity != 0
-                && r.Description.EndsWith("TFR from Type 7", StringComparison.Ordinal))
+                && r.Description.EndsWith("TFR from Type 7", StringComparison.OrdinalIgnoreCase))
             .Select(r => (r.Date, r.Symbol, Math.Abs(r.Quantity))).ToHashSet();
         // OFX can truncate the transfer name before the ACAT reference present in the CSV.
         var truncatedMatches = new HashSet<FirstTradeExportRow>();
@@ -119,26 +119,40 @@ partial class WebUtil
                 && (source != "CSV" || tx.Type != "OTHER" || tx.Quantity == 0
                     || IsFirstTradeOutgoingAcats(r.Description) == IsFirstTradeOutgoingAcats(tx.Description)
                         && (!type7Journals.Contains((tx.Date, tx.Symbol, Math.Abs(tx.Quantity))) && !IsFirstTradeType7Transfer(tx)
-                            || Type7JournalLabel(r.Description) == Type7JournalLabel(tx.Description)))
+                            || MatchesType7JournalLabel(r.Description, tx)))
                 && (r.Subaccount is null || r.Subaccount.Equals(tx.Subaccount, StringComparison.OrdinalIgnoreCase))).ToList();
             if (candidates.Count > 1)
-                candidates = candidates.Where(r => Clean(r.Description) == Clean(tx.Description)).ToList();
+            {
+                var exact = candidates.Where(r => Clean(r.Description) == Clean(tx.Description)).ToList();
+                // Reserve case-variant Type 7 rows when a legacy journal's CSV description has a different prefix.
+                candidates = exact.Count == 0 && source == "CSV" && type7Journals.Contains((tx.Date, tx.Symbol, Math.Abs(tx.Quantity)))
+                    && IsFirstTradeSubaccountTransfer(tx) && !IsFirstTradeType7Transfer(tx)
+                    && candidates.Any(r => Type7JournalLabel(r.Description) != Type7JournalLabel(r.Description, StringComparison.Ordinal))
+                    ? candidates.Where(r => Type7JournalLabel(r.Description) == Type7JournalLabel(r.Description, StringComparison.Ordinal)).ToList()
+                    : exact;
+            }
             if (candidates.Count > 1 && candidates.Distinct().Count() == 1) candidates = [candidates[0]];
             if (candidates.Count > 1) throw new FirstTradeException($"ambiguous {source} transaction match");
             var found = candidates.SingleOrDefault();
             if (found is not null) rows.Remove(found);
             return found;
         }
-        static string? Type7JournalLabel(string description) =>
-            description.EndsWith("TFR from Type 7", StringComparison.Ordinal) ? "TFR from Type 7"
-            : description.EndsWith("TFR to Type 2", StringComparison.Ordinal) ? "TFR to Type 2" : null;
+        static bool MatchesType7JournalLabel(string csvDescription, FirstTradeTransaction tx)
+        {
+            if (IsFirstTradeType7Transfer(tx))
+                return Type7JournalLabel(csvDescription) == Type7JournalLabel(tx.Description);
+            return Type7JournalLabel(csvDescription, StringComparison.Ordinal) == Type7JournalLabel(tx.Description, StringComparison.Ordinal);
+        }
+        static string? Type7JournalLabel(string description, StringComparison comparison = StringComparison.OrdinalIgnoreCase) =>
+            description.EndsWith("TFR from Type 7", comparison) ? "TFR from Type 7"
+            : description.EndsWith("TFR to Type 2", comparison) ? "TFR to Type 2" : null;
         static string Clean(string value) => Regex.Replace(value.ToUpperInvariant(), @"\s+", " ").Trim();
     }
 
     private static string NormalizeFirstTradeCashType(string type, string description, decimal quantity, decimal amount)
     {
         if (type != "OTHER") return type;
-        if (quantity == 0 && amount < 0 && IsFirstTradeTransferFee(description)) return "ACATS_FEE";
+        if (quantity == 0 && amount < 0 && IsFirstTradeTransferFee(amount, quantity, description)) return "ACATS_FEE";
         if (quantity == 0 && amount != 0 && IsFirstTradeOutgoingAcats(description)) return "ACATS_CASH";
         if (IsFirstTradeFeeReimbursement(description)) return "FEE_REFUND";
         if (description.Contains("CASH ADVANCE ATM ", StringComparison.Ordinal)) return "WITHDRAWAL";
@@ -149,17 +163,46 @@ partial class WebUtil
     private static bool IsFirstTradeFeeReimbursement(string description) =>
         Regex.IsMatch(description, @"\bTRANSACTION FEE REIMB\b", RegexOptions.CultureInvariant);
 
-    private static bool IsFirstTradeTransferFee(string description) =>
-        description.Trim().Equals("TRANSFER FEE", StringComparison.OrdinalIgnoreCase)
-        || (Regex.IsMatch(description, @"\bACAT", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
-            && Regex.IsMatch(description, @"\bTRANSFER FEE\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+    private static bool IsFirstTradeTransferFee(decimal debit, decimal quantity, params string[] descriptions)
+    {
+        var recognized = false;
+        foreach (var description in descriptions)
+        {
+            var text = description.Trim();
+            var fee = Regex.Match(text, @"\ATRANSFER[ \t]+FEE[ \t]*\$[ \t]*([0-9]+(?:\.[0-9]+)?)\z",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (fee.Success && quantity == 0)
+            {
+                // Compare the digits directly: parsing an over-precise decimal could round a mismatch away.
+                if (CanonicalAmount(fee.Groups[1].Value) != CanonicalAmount((-debit).ToString(CultureInfo.InvariantCulture)))
+                    throw new FirstTradeException("transfer fee description amount: exact validation failed");
+                recognized = true;
+            }
+            else if (text.Equals("TRANSFER FEE", StringComparison.OrdinalIgnoreCase)
+                || (Regex.IsMatch(text, @"\bACAT", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+                    && Regex.IsMatch(text, @"\bTRANSFER FEE\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)))
+                recognized = true;
+        }
+        return recognized;
+
+        static string CanonicalAmount(string value) =>
+            (value.Contains('.') ? value.TrimEnd('0').TrimEnd('.') : value).TrimStart('0');
+    }
 
     private static bool IsFirstTradeOutgoingAcats(string description) =>
         Regex.IsMatch(description, @"\bTRANSFER TO .+ ACAT", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static bool IsFirstTradeType7Transfer(FirstTradeTransaction tx) => tx.Type == "OTHER" && tx.Quantity != 0
-        && (tx.Subaccount == "Margin" && tx.Description.EndsWith("TFR to Type 2", StringComparison.Ordinal)
-            || tx.Subaccount == "Unknown" && tx.Description.EndsWith("TFR from Type 7", StringComparison.Ordinal));
+    private static bool IsFirstTradeType7Transfer(FirstTradeTransaction tx)
+    {
+        if (tx.Type != "OTHER" || tx.Quantity == 0 || tx.Subaccount is not ("Margin" or "Unknown")) return false;
+        var suffix = tx.Subaccount == "Margin" ? "TFR to Type 2" : "TFR from Type 7";
+        return tx.Description.EndsWith(suffix, StringComparison.Ordinal)
+            || tx.Description.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+                && !IsFirstTradeOutgoingAcats(tx.Description) && !IsFirstTradeIncomingAcats(tx.Description);
+    }
+
+    private static bool IsFirstTradeIncomingAcats(string description) =>
+        Regex.IsMatch(description, @"\bTRANSFER FROM .+ ACAT", RegexOptions.IgnoreCase);
 
     private static bool IsFirstTradeSubaccountTransfer(FirstTradeTransaction tx) => tx.Type == "OTHER" && tx.Quantity != 0
         && ((tx.Subaccount == "Cash" && (tx.Description.EndsWith("TFR to Type 2", StringComparison.Ordinal)
@@ -277,7 +320,7 @@ partial class WebUtil
                     && description.StartsWith("INTEREST ON CREDIT BALANCE", StringComparison.Ordinal) => "INTEREST",
                 "INVBANKTRAN" when Text("NAME") is "XFER CASH TO MARGIN" or "XFER MARGIN TO CASH" => "OTHER",
                 "INVBANKTRAN" when Text("TRNTYPE") == "DEBIT" && Number("TRNAMT") < 0
-                    && (IsFirstTradeTransferFee(Text("NAME")) || IsFirstTradeTransferFee(description)) => "ACATS_FEE",
+                    && IsFirstTradeTransferFee(Number("TRNAMT"), Number("UNITS"), Text("NAME"), description) => "ACATS_FEE",
                 "INVBANKTRAN" when (Text("TRNTYPE") == "CREDIT" && Number("TRNAMT") > 0
                     || Text("TRNTYPE") == "DEBIT" && Number("TRNAMT") < 0)
                     && (IsFirstTradeOutgoingAcats(description) || IsFirstTradeOutgoingAcats(Text("NAME"))) => "ACATS_CASH",
