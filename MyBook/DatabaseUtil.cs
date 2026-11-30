@@ -5549,6 +5549,8 @@ namespace MyBook
                         throw new InvalidOperationException($"Invalid exchange rate: {rate.source}/{rate.currency} {rate.rateDate:O}.");
                     MySqlDecimalColumnTypes.ValidateCurrencyValue(value, nameof(RateHistory));
                 }
+                if (rate.exchangeRateToRmb.HasValue != rate.exchangeRateFromRmb.HasValue)
+                    continue;
                 var existing = db.Queryable<RateHistory>().Where(r => r.source == rate.source
                     && r.currency == rate.currency && r.rateDate == rate.rateDate).First();
                 if (existing is null)
