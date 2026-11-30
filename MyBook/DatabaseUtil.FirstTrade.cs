@@ -47,15 +47,15 @@ partial class DatabaseUtil
         var accounts = GetAllAccounts().ToDictionary(a => a.name, StringComparer.OrdinalIgnoreCase);
         var rows = db.Queryable<Record>().Includes(r => r.Holding).Includes(r => r.Account)
             .Where(r => r._account_Id != account.Id && r.date >= since && r.date < until
-                && r.HoldingQuantity == -quantity && r.isInternal && r.t == CurrencyType.USD && !r.isRefundMatched)
+                && (r.HoldingQuantity == quantity || r.HoldingQuantity == -quantity) && r.isInternal && r.t == CurrencyType.USD && !r.isRefundMatched)
             .ToList().Where(r => !IsAcatsCancellation(r)
                 && r.Account is not null
                 && r.Holding?.code == symbol && r.Holding.holdingType == holdingType
-                && (quantity > 0 ? r.v < 0 : r.v > 0 && IsAcatsTransfer(r))
+                && (r.HoldingQuantity < 0 ? r.v < 0 : r.v > 0 && IsAcatsTransfer(r))
                 && r.matchedRecordId == null
                 && ResolveInternalTransferTargetAccount(r, accounts)?.Id == account.Id).ToList();
         if (rows.Count != 1) throw new WebUtil.FirstTradeException(
-            $"ACATS transfer on {date:yyyy-MM-dd} requires exactly one matching {(quantity > 0 ? "outgoing" : "incoming")} record; found {rows.Count}");
-        return new(date, symbol, quantity, -rows[0].v, rows[0].Account!.name, rows[0].Id);
+            $"ACATS transfer on {date:yyyy-MM-dd} requires exactly one matching counterparty record; found {rows.Count}");
+        return new(date, symbol, -rows[0].HoldingQuantity, -rows[0].v, rows[0].Account!.name, rows[0].Id);
     }
 }
