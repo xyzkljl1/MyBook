@@ -16,6 +16,9 @@ partial class PubWebUtil
     private static DateOnly BeijingQuoteDate(DateTime localTime) => DateOnly.FromDateTime(
         new DateTimeOffset(DateTime.SpecifyKind(localTime, DateTimeKind.Local)).ToOffset(TimeSpan.FromHours(8)).DateTime);
 
+    internal static DateTime HuilvbaQuoteTime(DateOnly day) =>
+        new DateTimeOffset(day.ToDateTime(TimeOnly.MinValue), TimeSpan.FromHours(8)).LocalDateTime;
+
     internal async Task FetchHuilvbaRates(RateSource source)
     {
         var through = BeijingQuoteDate(DateTime.Now).AddDays(-1);
@@ -109,7 +112,7 @@ partial class PubWebUtil
             .Select(p => new RateHistory
             {
                 source = source, currency = currency, fetchedAt = fetchedAt,
-                rateDate = new DateTimeOffset(p.Day.ToDateTime(TimeOnly.MinValue), TimeSpan.FromHours(8)).LocalDateTime,
+                rateDate = HuilvbaQuoteTime(p.Day),
                 exchangeRateToRmb = p.Quote.Buy / 100m,
                 exchangeRateFromRmb = p.Quote.Sell.HasValue ? decimal.Round(100m / p.Quote.Sell.Value, 18, MidpointRounding.AwayFromZero) : null
             }).ToList();

@@ -29,7 +29,12 @@ partial class DatabaseUtil
             var debits = candidates.Where(record => record.v < 0).ToList();
             var targets = candidates.ToDictionary(record => record.Id,
                 record => ResolveInternalTransferTargetAccount(record, accounts)?.Id);
-            foreach (var (debit, credit) in FindFullStatementRepaymentPairs(credits, debits, targets, statementImportId))
+            var quoteTime = PubWebUtil.HuilvbaQuoteTime(DateOnly.FromDateTime(date));
+            var rates = new Lazy<Dictionary<CurrencyType, decimal?>>(() => db.Queryable<RateHistory>()
+                .Where(rate => rate.source == RateSource.HlbIcbc && rate.rateDate == quoteTime)
+                .ToList().ToDictionary(rate => rate.currency, rate => rate.exchangeRateFromRmb));
+            foreach (var (debit, credit) in FindFullStatementRepaymentPairs(credits, debits, targets, statementImportId,
+                currency => rates.Value.GetValueOrDefault(currency)))
             {
                 var previousKey = db.Ado.GetString("""
                     SELECT MAX(statementKey) FROM StatementImports
@@ -56,7 +61,7 @@ partial class DatabaseUtil
     }
 
     private static List<(Record Debit, Record Credit)> FindFullStatementRepaymentPairs(List<Record> credits,
-        List<Record> debits, Dictionary<int, int?> targets, int statementImportId)
+        List<Record> debits, Dictionary<int, int?> targets, int statementImportId, Func<CurrencyType, decimal?> fromRmbRate)
     {
         var pairs = new List<(Record Debit, Record Credit)>();
         foreach (var day in credits.GroupBy(record => record.date.Date))
@@ -66,21 +71,48 @@ partial class DatabaseUtil
             if (outgoing.Count == 0) continue;
             // The user confirms these automatic repayments settle the entire previous statement.
             // Without a bank conversion ID, both directions must have exactly one eligible counterpart.
-            var candidates = day.ToDictionary(credit => credit.Id, credit => outgoing.Where(debit =>
-                (targets[credit.Id] is not { } debitAccount || debitAccount == debit._account_Id)
-                && (targets[debit.Id] is not { } creditAccount || creditAccount == credit._account_Id)).ToList());
-            foreach (var credit in day)
+            var candidates = (from credit in day from debit in outgoing
+                where (targets[credit.Id] is not { } debitAccount || debitAccount == debit._account_Id)
+                    && (targets[debit.Id] is not { } creditAccount || creditAccount == credit._account_Id)
+                select (Debit: debit, Credit: credit)).ToList();
+            var byCredit = candidates.ToLookup(pair => pair.Credit.Id);
+            var byDebit = candidates.ToLookup(pair => pair.Debit.Id);
+            foreach (var record in day.Concat(outgoing).Where(record => record._statementImport_Id == statementImportId))
             {
-                var matches = candidates[credit.Id];
-                if (credit._statementImport_Id != statementImportId
-                    && !matches.Any(record => record._statementImport_Id == statementImportId))
-                    continue;
-                if (matches.Count != 1 || candidates.Values.Count(list => list.Any(record => record.Id == matches[0].Id)) != 1)
-                    throw new InvalidOperationException($"Ambiguous full statement repayment on {day.Key:yyyy-MM-dd}: "
-                        + $"credit={credit.Id}; credits={day.Count()}; debits={outgoing.Count}; candidates={matches.Count}.");
-                pairs.Add((matches[0], credit));
+                bool isCredit = record.v > 0;
+                if (!isCredit && !byDebit.Contains(record.Id)) continue;
+                var eligible = Narrow((isCredit ? byCredit : byDebit)[record.Id].ToList());
+                if (eligible.Count == 1)
+                {
+                    var pair = eligible[0];
+                    var reverse = Narrow((isCredit ? byDebit[pair.Debit.Id] : byCredit[pair.Credit.Id]).ToList());
+                    if (reverse.Count == 1 && reverse[0].Debit.Id == pair.Debit.Id && reverse[0].Credit.Id == pair.Credit.Id)
+                    {
+                        pairs.Add(pair);
+                        continue;
+                    }
+                }
+                var creditId = isCredit ? record.Id : byDebit[record.Id].First().Credit.Id;
+                throw new InvalidOperationException($"Ambiguous full statement repayment on {day.Key:yyyy-MM-dd}: "
+                    + $"credit={creditId}; credits={day.Count()}; debits={outgoing.Count}; candidates={byCredit[creditId].Count()}.");
             }
         }
-        return pairs;
+        return pairs.DistinctBy(pair => pair.Credit.Id).ToList();
+
+        List<(Record Debit, Record Credit)> Narrow(List<(Record Debit, Record Credit)> options)
+        {
+            if (options.Count <= 1) return options;
+            var exact = options.Where(pair => pair.Credit.DescCurrency is { t: CurrencyType.RMB } amount
+                && amount.v == -pair.Debit.v).ToList();
+            if (exact.Count != 0) return exact;
+            return options.Where(pair =>
+            {
+                if (pair.Credit.DescCurrency?.t == CurrencyType.RMB) return false;
+                var rate = fromRmbRate(pair.Credit.t);
+                if (rate is not > 0)
+                    throw new InvalidOperationException($"Missing ICBC sell rate for {pair.Credit.t} on {pair.Credit.date:yyyy-MM-dd}.");
+                return Math.Abs(-pair.Debit.v * rate.Value - pair.Credit.v) <= pair.Credit.v * 0.01m;
+            }).ToList();
+        }
     }
 }
