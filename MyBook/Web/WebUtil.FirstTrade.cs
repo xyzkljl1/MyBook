@@ -165,7 +165,14 @@ namespace MyBook
             // Only these two FirstTrade aggregate checks allow a difference below USD 200.
             // Holdings and records always use detail values; never create a residual adjustment.
             var equityTotal = holdings.Where(h => h.holdingType != HoldingType.Cash).Sum(h => h.totalPrice.v);
-            if (Math.Abs(equityTotal - FirstTradeNumber(balance, "long_stock_value")) >= 200m)
+            decimal reportedEquityTotal;
+            try { reportedEquityTotal = FirstTradeNumber(balance, "long_stock_value"); }
+            catch (FirstTradeException) when (equities.Count == 0 && !balance.TryGetProperty("long_stock_value", out _)
+                && endingCash == FirstTradeNumber(balance, "total_account_value"))
+            {
+                reportedEquityTotal = 0;
+            }
+            if (Math.Abs(equityTotal - reportedEquityTotal) >= 200m)
                 throw new FirstTradeException("equity subtotal: difference must be less than USD 200");
             var endingTotal = holdings.Sum(h => h.totalPrice.v);
             if (Math.Abs(endingTotal - FirstTradeNumber(balance, "total_account_value")) >= 200m)
