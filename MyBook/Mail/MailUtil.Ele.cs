@@ -18,7 +18,7 @@ partial class MailUtil
             or "大象银行EleBank - 电邮验证成功" or "大象银行EleBank - 电邮验证码"
             or "大象银行实体卡申领通知" or "大象银行开卡通知" or "大象银行绑卡通知"
             or "大象银行实体卡发出通知" or "大象银行EleBank - 电子月结单通知"
-            or "大象银行实体卡激活成功通知") return false;
+            or "大象银行实体卡激活成功通知" or "大象银行EleBank - 账户密码修改提醒") return false;
         throw new MailParseException("Unsupported ELE mail subject.");
     }
 
